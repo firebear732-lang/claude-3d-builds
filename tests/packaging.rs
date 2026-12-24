@@ -1,9 +1,13 @@
 use serde_json::Value;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
 fn read(path: &str) -> String {
-    fs::read_to_string(path).unwrap_or_else(|e| panic!("read {path}: {e}"))
+    // Normalize CRLF so the tests behave the same on Windows checkouts.
+    fs::read_to_string(path)
+        .unwrap_or_else(|e| panic!("read {path}: {e}"))
+        .replace("\r\n", "\n")
 }
 
 #[test]
@@ -45,9 +49,11 @@ fn launcher_and_docs() {
     assert!(bin.starts_with("#!/bin/sh"));
     assert!(bin.contains("mcp"));
     assert!(bin.contains("target/release/claude3d"));
+    #[cfg(unix)]
     assert!(fs::metadata("bin/claude3d-mcp").unwrap().permissions().mode() & 0o111 != 0);
     let demo = read("scripts/demo.sh");
     assert!(demo.contains("claude3d"));
+    #[cfg(unix)]
     assert!(fs::metadata("scripts/demo.sh").unwrap().permissions().mode() & 0o111 != 0);
 
     let readme = read("README.md");

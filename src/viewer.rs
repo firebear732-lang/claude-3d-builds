@@ -15,8 +15,9 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::rc::Rc;
-use std::os::unix::fs::MetadataExt;
+#[cfg(unix)]
 use std::os::unix::io::AsRawFd;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -73,6 +74,7 @@ pub fn has_display() -> bool {
     std::env::var("DISPLAY").map(|v| !v.is_empty()).unwrap_or(false)
 }
 
+#[cfg(unix)]
 fn pid_alive(pid: i64) -> bool {
     if pid <= 0 {
         return false;
@@ -86,6 +88,33 @@ fn pid_alive(pid: i64) -> bool {
     matches!(e.raw_os_error(), Some(libc::EPERM))
 }
 
+#[cfg(windows)]
+fn pid_alive(pid: i64) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+    #[allow(non_snake_case)]
+    mod ffi {
+        extern "system" {
+            pub fn OpenProcess(dwDesiredAccess: u32, bInheritHandle: i32, dwProcessId: u32) -> *mut core::ffi::c_void;
+            pub fn GetExitCodeProcess(hProcess: *mut core::ffi::c_void, lpExitCode: *mut u32) -> i32;
+            pub fn CloseHandle(hObject: *mut core::ffi::c_void) -> i32;
+        }
+    }
+    unsafe {
+        let h = ffi::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid as u32);
+        if h.is_null() {
+            return false;
+        }
+        let mut code = 0u32;
+        let ok = ffi::GetExitCodeProcess(h, std::ptr::addr_of_mut!(code));
+        ffi::CloseHandle(h);
+        ok != 0 && code == STILL_ACTIVE
+    }
+}
+
 fn acquire_lock(path: &Path) -> Option<File> {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
@@ -96,15 +125,20 @@ fn acquire_lock(path: &Path) -> Option<File> {
         .append(true)
         .open(path)
         .ok()?;
-    let rc = unsafe { libc::flock(fh.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if rc == 0 {
-        Some(fh)
-    } else {
-        None
+    #[cfg(unix)]
+    {
+        let rc = unsafe { libc::flock(fh.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            return None;
+        }
     }
+    // shortcut: no flock on Windows, single-viewer dedupe relies on pid_alive in viewer.json,
+    // upgrade to LockFileEx if duplicate windows ever appear
+    Some(fh)
 }
 
 fn release_lock(fh: File) {
+    #[cfg(unix)]
     unsafe {
         libc::flock(fh.as_raw_fd(), libc::LOCK_UN);
     }
@@ -195,6 +229,7 @@ pub fn ensure_viewer(
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .current_dir(&root);
+    #[cfg(unix)]
     command.process_group(0);
     match command.spawn() {
         Ok(child) => {
@@ -286,10 +321,12 @@ pub fn clean_geometry(text: &str) -> Option<String> {
 }
 
 fn stat_mtime_ns(path: &Path) -> i64 {
-    match fs::metadata(path) {
-        Ok(m) => m.mtime() * 1_000_000_000 + m.mtime_nsec(),
-        Err(_) => 0,
-    }
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(0)
 }
 
 fn fingerprint(root: &Path) -> (i64, i64, i64) {
@@ -301,14 +338,14 @@ fn fingerprint(root: &Path) -> (i64, i64, i64) {
 }
 
 fn model_changed(root: &Path, version: i64) -> bool {
-    let model_m = match fs::metadata(root.join(MODEL_FILE)) {
-        Ok(m) => m.mtime() * 1_000_000_000 + m.mtime_nsec(),
-        Err(_) => return false,
-    };
-    let meta_m = match fs::metadata(version_dir(root, version).join("meta.json")) {
-        Ok(m) => m.mtime() * 1_000_000_000 + m.mtime_nsec(),
-        Err(_) => return false,
-    };
+    let model_m = stat_mtime_ns(&root.join(MODEL_FILE));
+    if model_m == 0 {
+        return false;
+    }
+    let meta_m = stat_mtime_ns(&version_dir(root, version).join("meta.json"));
+    if meta_m == 0 {
+        return false;
+    }
     model_m > meta_m + 1_000_000
 }
 
